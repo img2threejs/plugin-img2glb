@@ -1,12 +1,17 @@
+import base64
+import io
 import json
 import os
+import runpy
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 import zlib
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 HARNESS = Path(os.environ.get("IMG2_HARNESS_PATH", PLUGIN_DIR.parent / "img2-harness")).resolve()
@@ -113,6 +118,84 @@ class ProbeTests(PluginCase):
         proc = self.run_py(TOOL, "--probe", "--image", empty, "--workspace", self.workspace)
         self.assertEqual(proc.returncode, 2)
         self.assertIn("empty", proc.stderr)
+
+
+class MeshyTests(PluginCase):
+    def run_meshy(self, responses=(), *, key="mock-key", extra=()):
+        stderr = io.StringIO()
+        with (patch.dict(os.environ, {"IMG2_HOME": str(self.home), "MESHY_API_KEY": key}),
+              patch.object(sys, "path", sys.path.copy()),
+              patch("urllib.request.urlopen", side_effect=responses) as http,
+              patch("time.sleep") as wait,
+              redirect_stderr(stderr), redirect_stdout(io.StringIO())):
+            tool = runpy.run_path(str(TOOL))
+            args = ["--image", str(self.image), "--workspace", str(self.workspace)]
+            self.assertEqual(tool["parse_args"](args).provider, "trellis")
+            result = tool["main"]([*args, "--provider", "meshy", *extra])
+        return result, stderr.getvalue(), http, wait
+
+    def task_response(self, body, retry_after=None):
+        response = io.BytesIO(json.dumps(body).encode("utf-8"))
+        response.headers = {} if retry_after is None else {"Retry-After": retry_after}
+        return response
+
+    def test_meshy_generates_and_records_glb(self):
+        gltf = b'{"meshes":[{}]} '
+        glb = b"glTF" + struct.pack("<IIII", 2, 20 + len(gltf), len(gltf), 0x4E4F534A) + gltf
+        url = "https://assets.example/reference.glb?signature=mock"
+        result, stderr, http, wait = self.run_meshy([
+            self.task_response({"id": "mesh-task", "status": "PENDING"}, "2"),
+            self.task_response({"status": "IN_PROGRESS"}),
+            self.task_response({"status": "SUCCEEDED", "output": {"model_urls": {"glb": url}}}),
+            io.BytesIO(glb),
+        ])
+        self.assertEqual(result, 0, stderr)
+        create, first_poll, second_poll, download = [call.args[0] for call in http.call_args_list]
+        self.assertEqual(create.get_method(), "POST")
+        self.assertEqual(create.full_url, "https://api.meshy.ai/openapi/v2/image-to-3d")
+        self.assertEqual(json.loads(create.data), {
+            "image_url": "data:image/png;base64," + base64.b64encode(self.image.read_bytes()).decode(),
+            "ai_model": "latest", "should_texture": False, "target_formats": ["glb"],
+        })
+        for poll in (first_poll, second_poll):
+            self.assertEqual(poll.get_method(), "GET")
+            self.assertEqual(poll.full_url, "https://api.meshy.ai/openapi/v2/tasks/mesh-task")
+        for request in (create, first_poll, second_poll):
+            self.assertEqual(request.get_header("Authorization"), "Bearer mock-key")
+            self.assertTrue(request.get_header("User-agent").startswith("img2threejs/"))
+        self.assertEqual([call.args[0] for call in wait.call_args_list], [2, 5])
+        self.assertEqual(download.full_url, url)
+        self.assertIsNone(download.get_header("Authorization"))
+        self.assertEqual(self.glb_artifact().read_bytes(), glb)
+        report = json.loads(self.glb_artifact().with_suffix(".report.json").read_text())
+        self.assertEqual(report["meshes"], 1)
+        state = json.loads((self.workspace / ".img2" / "state.json").read_text())
+        generation = state["plugins"]["img2glb"]["lastGenerate"]
+        self.assertEqual(generation["provider"], "meshy")
+        self.assertEqual(generation["taskId"], "mesh-task")
+
+    def test_meshy_failed_task_does_not_download(self):
+        result, stderr, http, _ = self.run_meshy([
+            self.task_response({"id": "mesh-task", "status": "PENDING"}, "0"),
+            self.task_response({"status": "FAILED", "task_error": {"code": "generation_failed"}}),
+        ], extra=("--meshy-model", "meshy-7.5"))
+        self.assertEqual(result, 1)
+        self.assertIn("mesh-task ended with status FAILED: generation_failed", stderr)
+        self.assertEqual(http.call_count, 2)
+        self.assertEqual(json.loads(http.call_args_list[0].args[0].data)["ai_model"], "meshy-7.5")
+        self.assertFalse(self.glb_artifact().exists())
+
+    def test_meshy_requires_key_before_network(self):
+        result, stderr, http, _ = self.run_meshy(key="")
+        self.assertEqual(result, 1)
+        self.assertIn("set MESHY_API_KEY", stderr)
+        http.assert_not_called()
+
+    def test_meshy_probe_needs_no_key_or_network(self):
+        result, stderr, http, _ = self.run_meshy(key="", extra=("--probe",))
+        self.assertEqual(result, 0, stderr)
+        http.assert_not_called()
+        self.assertFalse(self.glb_artifact().exists())
 
 
 class GateTests(PluginCase):
