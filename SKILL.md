@@ -42,17 +42,26 @@ python3 "$SKILL_DIR/tools/img2glb.py" --image <path/to/image> --workspace "$PWD"
 Live generation with Meshy (network + `MESHY_API_KEY` in the environment):
 
 ```bash
-python3 "$SKILL_DIR/tools/img2glb.py" --provider meshy \
+python3 "$SKILL_DIR/tools/img2glb.py" --provider meshy --accept-meshy-upload \
   --image <path/to/image> --workspace "$PWD"
 ```
 
-Only use Meshy when the user opts in to sending their image to Meshy and using API credits.
+Pass `--accept-meshy-upload` only after the user agrees to send this image to
+Meshy for one paid generation. Consent is required for every new submission;
+`--provider meshy` alone does not send the image.
 It accepts a single JPG, PNG, or WebP (up to 20 MB, at least 32 pixels on each side)
 and produces an untextured GLB. `--meshy-model` defaults to `latest` for the newest
 standard geometry model; set it to a specific supported model for reproducibility.
 The TRELLIS-specific flags above do not apply to Meshy. See the
 [Meshy API documentation](https://docs.meshy.ai/api/v2/image-to-3d) and
 [credit pricing](https://docs.meshy.ai/api/pricing).
+
+If a task was accepted but polling or download was interrupted, run the same
+command with `--resume-meshy` instead of `--accept-meshy-upload`, using the same
+image and workspace. It polls the saved task for up to an hour and downloads the
+result without uploading the image or starting a new task. If the submit was
+interrupted before an ID was recorded, check your Meshy tasks before removing
+the `<stem>.meshy-task.json` record and starting a new paid generation.
 
 Gate (offline, verifies the emitted artifact):
 
@@ -70,6 +79,8 @@ All artifacts land under the user's workspace, never in a checkout:
 - `<workspace>/.img2/artifacts/img2glb/<stem>.glb` — the mesh (Three.js loads it via GLTFLoader)
 - `<workspace>/.img2/artifacts/img2glb/<stem>.report.json` — stdlib GLB inspection
   (mesh/material counts, `extensionsRequired`, Draco/meshopt compression flag)
+- `<workspace>/.img2/artifacts/img2glb/<stem>.meshy-task.json` — Meshy submission
+  record for resuming until the result is published or the remote task fails
 
 State is recorded under the plugin's own subtree in `<workspace>/.img2/state.json`
 (`lastProbe`, `lastGenerate`).
